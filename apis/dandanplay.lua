@@ -231,7 +231,9 @@ local function match_episode(animeTitle, bangumiId, episode_num, api_server)
         return
     end
 
+    local gen = LOAD_GENERATION
     call_cmd_async(args, function(error, json)
+        if gen ~= LOAD_GENERATION then return end
         if error then
             show_message("HTTP 请求失败，打开控制台查看详情", 5)
             msg.error(error)
@@ -273,6 +275,7 @@ local function match_anime()
     local encoded_query = url_encode(title)
     local servers = get_api_server_list(options.api_server)
 
+    local gen = LOAD_GENERATION
     local matched = false
     local cancel_fn = nil
 
@@ -283,7 +286,10 @@ local function match_anime()
     end
 
     local function per_response(server, err, out)
-        if matched then return end
+        if matched or gen ~= LOAD_GENERATION then
+            if gen ~= LOAD_GENERATION and cancel_fn then pcall(cancel_fn) end
+            return
+        end
         if err then
             msg.debug(("search anime failed for %s: %s"):format(server, tostring(err)))
             return
@@ -338,6 +344,7 @@ local function match_anime()
     end
 
     local function final_cb()
+        if gen ~= LOAD_GENERATION then return end
         if not matched then
             mp.commandv("script-message", "auto_load_fallback")
             msg.info("没有找到合适的匹配结果")
@@ -383,6 +390,7 @@ local function match_file(file_path, file_name, callback)
 
     local servers = get_api_server_list(options.api_server)
 
+    local gen = LOAD_GENERATION
     local matched = false
     local cancel_fn = nil
 
@@ -396,7 +404,10 @@ local function match_file(file_path, file_name, callback)
     end
 
     local function per_response(server, err, out)
-        if matched then return end
+        if matched or gen ~= LOAD_GENERATION then
+            if gen ~= LOAD_GENERATION and cancel_fn then pcall(cancel_fn) end
+            return
+        end
         if err then
             msg.debug(("match failed for %s: %s"):format(server, tostring(err)))
             return
@@ -415,6 +426,7 @@ local function match_file(file_path, file_name, callback)
     end
 
     local function final_cb()
+        if gen ~= LOAD_GENERATION then return end
         if not matched then
             mp.commandv("script-message", "auto_load_fallback")
             callback("没有找到hash匹配的剧集")
@@ -426,7 +438,9 @@ end
 
 -- 异步获取弹幕数据
 function fetch_danmaku_data(args, callback)
+    local gen = LOAD_GENERATION
     call_cmd_async(args, function(error, json)
+        if gen ~= LOAD_GENERATION then return end
         if error then
             show_message("获取数据失败", 3)
             msg.error("HTTP 请求失败：" .. error)
@@ -526,7 +540,9 @@ function fetch_danmaku(episodeId, from_menu, api_server)
         return
     end
 
+    local gen = LOAD_GENERATION
     fetch_danmaku_data(args, function(data)
+        if gen ~= LOAD_GENERATION then return end
         handle_fetched_danmaku(data, url, from_menu)
     end)
 end
@@ -608,6 +624,7 @@ function add_danmaku_source_online(query, from_menu)
         return
     end
 
+    local gen = LOAD_GENERATION
     local matched = false
     local cancel_fn = nil
 
@@ -617,7 +634,10 @@ function add_danmaku_source_online(query, from_menu)
     end
 
     local function per_response(server, err, out)
-        if matched then return end
+        if matched or gen ~= LOAD_GENERATION then
+            if gen ~= LOAD_GENERATION and cancel_fn then pcall(cancel_fn) end
+            return
+        end
         if err then
             msg.debug(("extcomment failed for %s: %s"):format(server, tostring(err)))
             return
@@ -636,6 +656,7 @@ function add_danmaku_source_online(query, from_menu)
     end
 
     local function final_cb()
+        if gen ~= LOAD_GENERATION then return end
         if not matched then
             -- 所有服务器都未返回有效弹幕，回退到备用服务器
             msg.info("所有服务器均无有效弹幕，尝试备用服务器")
@@ -710,10 +731,13 @@ function get_danmaku_with_hash(file_name, file_path)
             table.insert(arg, options.proxy)
         end
 
+        local gen = LOAD_GENERATION
         call_cmd_async(arg, function(error)
+            if gen ~= LOAD_GENERATION then return end
             file_path = utils.join_path(DANMAKU_PATH, temp_file)
 
             match_file(file_path, file_name, function(error)
+                if gen ~= LOAD_GENERATION then return end
                 if error then
                     msg.error(error)
                     msg.info("尝试通过解析文件名获取弹幕")
