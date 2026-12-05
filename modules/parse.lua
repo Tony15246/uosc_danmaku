@@ -459,7 +459,7 @@ local function crowd_settings()
         medium_threshold = medium_threshold, high_threshold = high_threshold}
 end
 
--- 找出新弹幕会撞上哪些弹幕, 再看它们一共占了多少行. 两条弹幕占了同一行, 那一行只算一次
+-- 按可能相撞的滚动弹幕估算拥挤程度. 重叠的高度只算一次, 再加上新弹幕自身的高度.
 function DanmakuArray:crowded_size(time, length, size, width, duration, settings)
     local velocity = (width + length) / duration
     local blocked = {}
@@ -685,7 +685,12 @@ function convert_danmaku_to_ass_events(force)
         end
     end
 
-    danmakus = merge_duplicate_danmaku(danmakus, options.merge_tolerance)
+    local scrolltime = tonumber(options.scrolltime) or 15
+    local merge_tolerance = options.merge_tolerance
+    if options.max_screen_danmaku > 0 and merge_tolerance <= 0 then
+        merge_tolerance = scrolltime
+    end
+    danmakus = merge_duplicate_danmaku(danmakus, merge_tolerance)
 
     if #danmakus == 0 then
         if not force then
@@ -703,7 +708,6 @@ function convert_danmaku_to_ass_events(force)
     local fontsize = tonumber(options.fontsize) or 50
     local fontsize_growth = tonumber(options.merge_fontsize_growth) or 8
     local fontsize_max = tonumber(options.merge_fontsize_max) or 100
-    local scrolltime = tonumber(options.scrolltime) or 15
     local fixtime = tonumber(options.fixtime) or 5
 
     local res_x = 1920
