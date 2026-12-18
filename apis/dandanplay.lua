@@ -388,7 +388,7 @@ mp.register_script_message('uosc_danmaku_hash_result', function(id, hash, t0)
     hash_pending[id] = nil
     if e.timer then e.timer:kill() end
     if t0 then
-        msg.info(('hash calculated: %s (took %.2fs)'):format(
+        msg.info(('✅ hash calculated: %s (took %.2fs)'):format(
             hash ~= '' and hash or '<empty>', mp.get_time() - tonumber(t0)))
     end
     hash = (hash and hash ~= '') and hash or nil
@@ -403,7 +403,7 @@ local function cancel_pending(id, reason)
     if worker.state == 'ready' then
         mp.commandv('script-message-to', worker.name, 'uosc_danmaku_hash_cancel', id)
     end
-    msg.verbose('hash request cancelled: ' .. tostring(reason))
+    msg.verbose('🚫 hash request cancelled: ' .. tostring(reason))
     return e
 end
 
@@ -413,7 +413,6 @@ local function request_hash(path, done)
         done(nil)
         return
     end
-    msg.info("开始计算文件 hash 值...")
 
     -- 同文件在途请求合并（Windows 路径大小写不敏感）
     local path_key = PLATFORM == "windows" and path:lower() or path
@@ -436,7 +435,7 @@ local function request_hash(path, done)
     e.timer = mp.add_timeout(HASH_TIMEOUT, function()
         local t = cancel_pending(id, 'timeout')
         if t then
-            msg.warn('hash timeout after ' .. HASH_TIMEOUT .. 's')
+            msg.warn('⚠️ hash timeout after ' .. HASH_TIMEOUT .. 's')
             -- → 假哈希 → 文件名匹配
             for _, cb in ipairs(t.cbs) do cb(nil) end
         end
@@ -488,65 +487,173 @@ end
 -- 尝试通过获取计算哈希匹配获取弹幕（哈希统一由 worker.lua 异步计算）
 local function match_file(file_path, file_name, callback, session)
     show_message("执行哈希匹配获取弹幕...", 15)
+    msg.info("🔁 执行哈希匹配，开始计算文件 hash 值...")
+    msg.verbose(("[hash-match] session=%d current=%d")
+        :format(session, match_session))
+
+    -- 哈希匹配使用的假哈希（hash 不可用时降级占位，API 仍按 hashAndFileName 处理）
+    local FAKE_HASH = "a1b2c3d4e5f67890abcd1234ef567890"
 
     request_hash(normalize(file_path), function(hash)
+        -- ── 会话过期校验 ──
         if session ~= match_session then
-            -- 文件已切换，旧匹配链作废
+            msg.verbose(("⚠️ 哈希匹配会话已过期(session=%d current=%d)，旧匹配链作废")
+                :format(session, match_session))
             return
         end
 
-        -- 进行哈希匹配获取弹幕
-        msg.info("进行 hash 匹配获取弹幕...")
-        local title, season_num, episode_num = parse_title()
-        if title and episode_num then
-            if season_num then
-                file_name = title .. " S" .. season_num .. "E" .. episode_num
-            else
-                file_name = title .. " E" .. episode_num
-            end
-        else
-            file_name = title
+        -- ── 哈希状态判定与日志 ──
+        local hash_ok = (type(hash) == "string" and #hash == 32)
+        if not hash_ok then
+            msg.warn(("⚠️ 视频 hash 值计算失败(得到 %s)，降级为假哈希文件名获取"):format(tostring(hash)))
+            msg.warn("    计算失败可能的降级原因: worker 未就绪 / 启动超时 / 计算超时 / 文件不可读")
+            show_message("哈希获取计算失败，使用文件名降级匹配", 5)
         end
 
-        local servers = get_api_server_list(options.api_server)
+        -- ── 构造 fileName ──
+        local title, season_num, episode_num = parse_title()
+        local has_title = (type(title) == "string" and title ~= "")
+        local effective_name
+        if has_title and episode_num then
+            if season_num then
+                effective_name = title .. " S" .. season_num .. "E" .. episode_num
+            else
+                effective_name = title .. " E" .. episode_num
+            end
+            msg.verbose(("视频标题解析: title=%s season=%s ep=%s → fileName=%s")
+                :format(title, tostring(season_num), tostring(episode_num), effective_name))
+        elseif has_title then
+            effective_name = title
+            msg.verbose(("视频标题解析仅得 title=%s（无集数），保留 fileName=%s")
+                :format(title, effective_name))
+        else
+            effective_name = file_name
+            msg.verbose(("视频标题解析失败，沿用原始 fileName=%s")
+                :format(tostring(effective_name)))
+        end
 
+        if not effective_name or effective_name == "" then
+            msg.error("🚫 无法构造 fileName 且无 fallback 名，终止匹配")
+            if callback then pcall(callback, "fileName 为空") end
+            return
+        end
+
+        -- ── 服务器准备 ──
+        local servers = get_api_server_list(options.api_server)
+        msg.info(("🔁 弹幕源获取中：将在 %d 个 api_server 上并发匹配 (hash_ok=%s)")
+            :format(#servers, tostring(hash_ok)))
+        if #servers == 0 then
+            msg.error("[hash-match] api_server 列表为空，无法匹配")
+            show_message("api_server 列表为空，请检查配置", 3)
+            if callback then pcall(callback, "api_server 为空") end
+            return
+        end
+        for i, s in ipairs(servers) do
+            msg.verbose(("哈希匹配 server[%d] = %s"):format(i, tostring(s)))
+        end
+
+        -- ── 并发匹配 ──
         local matched = false
         local cancel_fn = nil
+        local responded_count = 0
+        local last_error = nil
+
 
         local function build_args(server)
             local url = server .. "/api/v2/match"
+            local body = {
+                fileName = effective_name,
+                fileHash = hash_ok and hash or FAKE_HASH,
+                matchMode = "hashAndFileName",
+            }
+            msg.verbose(("[hash-match] POST %s  body=%s")
+                :format(url, utils.format_json(body)))
             return make_danmaku_request_args("POST", url,
                 { ["Content-Type"] = "application/json" },
-                { fileName = file_name,
-                  fileHash = hash or "a1b2c3d4e5f67890abcd1234ef567890",
-                  matchMode = "hashAndFileName" })
+                body)
         end
+
 
         local function per_response(server, err, out)
             if matched then return end
+            responded_count = responded_count + 1
+
             if err then
-                msg.debug(("match failed for %s: %s"):format(server, tostring(err)))
+                last_error = err
+                msg.warn(("🚫 哈希匹配：server=%s 请求失败: %s")
+                    :format(tostring(server), tostring(err)))
+                return
+            end
+            if not out or out == "" then
+                msg.warn(("🚫 哈希匹配：server=%s 返回空响应")
+                    :format(tostring(server)))
                 return
             end
             local data = utils.parse_json(out)
-            if not data or not data.isMatched then
+            if not data then
+                msg.warn(("🚫 哈希匹配：server=%s JSON 解析失败 (前 120 字符): %s")
+                    :format(tostring(server), tostring(out):sub(1, 120)))
                 return
             end
-            matched = true
-            DANMAKU.anime = data.matches[1].animeTitle
-            DANMAKU.episode = data.matches[1].episodeTitle
-            msg.info("匹配成功获取源地址url，开始解析弹幕")
+            if data.errorCode and tonumber(data.errorCode) ~= 0 then
+                last_error = data.errorMessage or ("errorCode=" .. tostring(data.errorCode))
+                msg.warn(("🚫 哈希匹配：server=%s 服务端错误 code=%s msg=%s")
+                    :format(tostring(server), tostring(data.errorCode), tostring(data.errorMessage)))
+                return
+            end
+            if not data.isMatched then
+                msg.verbose(("🚫 哈希匹配：server=%s 未命中 (isMatched=%s matchMode=%s errorCode=%s)")
+                    :format(tostring(server), tostring(data.isMatched),
+                        tostring(data.matchMode), tostring(data.errorCode)))
+                return
+            end
 
-            set_episode_id(data.matches[1].episodeId, nil, server)
+
+            local first = data.matches and data.matches[1]
+            if not first or not first.episodeId then
+                msg.warn(("🚫 哈希匹配：server=%s 返回 isMatched=true 但 matches 无效: %s")
+                    :format(tostring(server), utils.format_json(data.matches or {})))
+                return
+            end
+
+            -- ── 成功 ──
+            matched = true
+            DANMAKU.anime = first.animeTitle
+            DANMAKU.episode = first.episodeTitle
+            msg.info("✅ 哈希匹配成功，已获取弹幕库URL源")
+            msg.info(("   server       = %s"):format(tostring(server)))
+            msg.info(("   hash_ok      = %s"):format(tostring(hash_ok)))
+            msg.info(("   animeTitle   = %s"):format(tostring(first.animeTitle)))
+            msg.info(("   episodeTitle = %s"):format(tostring(first.episodeTitle)))
+            msg.info(("   episodeId    = %s"):format(tostring(first.episodeId)))
+            msg.info(("   matchMode    = %s"):format(tostring(data.matchMode)))
+
+            msg.info("🔁 开始解析URL源获取弹幕...")
+            show_message("哈希匹配成功，开始解析URL源获取弹幕...", 5)
+            set_episode_id(first.episodeId, nil, server)
             if cancel_fn then pcall(cancel_fn) end
             if callback then pcall(callback) end
         end
 
         local function final_cb()
-            if not matched then
-                mp.commandv("script-message", "auto_load_fallback")
-                callback("没有找到 hash 匹配的剧集")
+            if matched then return end
+
+            local detail
+            if responded_count == 0 then
+                detail = "所有服务器均无响应(超时或网络错误)"
+                msg.error("哈希匹配：" .. detail .. " (共 " .. #servers .. " 个)")
+            else
+                detail = ("%d/%d 个服务器已响应，但均未命中")
+                    :format(responded_count, #servers)
+                msg.warn("哈希匹配：" .. detail)
             end
+            if last_error then
+                msg.warn("哈希匹配-最后一次错误: " .. tostring(last_error))
+            end
+
+            show_message("哈希匹配未命中，回退为文件名匹配", 5)
+            mp.commandv("script-message", "auto_load_fallback")
+            if callback then pcall(callback, "没有找到 hash 匹配的剧集: " .. detail) end
         end
 
         cancel_fn = parallel_requests(servers, build_args, per_response, final_cb,
