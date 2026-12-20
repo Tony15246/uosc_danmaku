@@ -586,6 +586,7 @@ function load_danmaku_for_url(path)
         return
     end
 
+    local dir = nil
     local title, season_num, episod_num = parse_title()
     local filename = url_decode(mp.get_property("media-title"))
     local episod_number = nil
@@ -600,7 +601,7 @@ function load_danmaku_for_url(path)
         addon_danmaku(dir, false)
         return
     end
-    get_danmaku_with_hash(filename, path)
+    match_danmaku(filename, path)
     addon_danmaku()
 end
 
@@ -640,8 +641,9 @@ function auto_load_danmaku(path, dir, filename, number)
                     local x = playing_number - history_number --获取集数差值
                     DANMAKU.episode = episode_number and string.format("第%s话", episode_number + x) or history_dir.episodeTitle
                     DANMAKU.api_server = history_api_server or nil
-                    show_message("自动加载上次匹配的弹幕", 3)
-                    msg.verbose("自动加载上次匹配的弹幕")
+                    msg.info(("🔁 历史记录：命中 (%s-%s) 集数差 x=%d")
+                        :format(tostring(DANMAKU.anime), tostring(DANMAKU.episode), x or 0))
+                    show_message("从历史记录自动加载弹幕...", 3)
                     if history_id then
                         local tmp_id = tostring(x + history_id)
                         set_episode_id(tmp_id)
@@ -651,13 +653,16 @@ function auto_load_danmaku(path, dir, filename, number)
                             history_extra.title, history_extra.year, history_extra.number, episodenum)
                     end
                 else
-                    get_danmaku_with_hash(filename, path)
+                    msg.info("🔁 历史记录：命中目录但无法推定集数，进入弹幕库获取")
+                    match_danmaku(filename, path)
                 end
             else
-                get_danmaku_with_hash(filename, path)
+                msg.info("🔁 历史记录：无该目录记录，进入弹幕库获取")
+                match_danmaku(filename, path)
             end
         else
-            get_danmaku_with_hash(filename, path)
+            msg.info("🔁 历史记录：history.json 不存在，弹幕库获取")
+            match_danmaku(filename, path)
         end
     end
 end
