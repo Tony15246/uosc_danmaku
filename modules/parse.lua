@@ -700,7 +700,7 @@ function convert_danmaku_to_ass_events(force)
     end
 
     if not force then
-        msg.info("已解析 " .. #danmakus .. " 条弹幕")
+        msg.verbose("已解析 " .. #danmakus .. " 条弹幕")
     end
 
     local fontsize = tonumber(options.fontsize) or 50
