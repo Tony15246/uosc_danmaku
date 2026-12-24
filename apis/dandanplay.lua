@@ -1,5 +1,8 @@
 local msg = require('mp.msg')
 local utils = require("mp.utils")
+local hash_client = require("apis/hash_client")
+
+local match_session = 0
 
 local function extract_url(url)
     local path = url:match("^https?://[^/]+(/[^%?]*)")
@@ -49,6 +52,8 @@ function set_episode_id(input, from_menu, api_server)
     DANMAKU.api_server = selected_server
 
     local episodeId = tonumber(input)
+    msg.verbose(("🔁 弹幕源：已确定 episodeId=%s @ %s")
+        :format(tostring(episodeId), tostring(selected_server)))
     write_history(episodeId, selected_server)
     set_danmaku_button()
     fetch_danmaku(episodeId, from_menu, selected_server)
@@ -222,7 +227,6 @@ local function normalize_danmaku_response(d)
     return d
 end
 
--- 尝试通过解析文件名匹配剧集
 local function match_episode(animeTitle, bangumiId, episode_num, api_server)
     local url = api_server .. "/api/v2/bangumi/" .. bangumiId
     local args = make_danmaku_request_args("GET", url)
@@ -256,16 +260,22 @@ local function match_episode(animeTitle, bangumiId, episode_num, api_server)
     end)
 end
 
+-- 尝试通过解析文件名匹配剧集
 local function match_anime()
     local anime_type = "tvseries"
     local title, season_num, episode_num = parse_title()
-    if not episode_num then
+    if not episode_num or not title or title == "" then
+        msg.error("🚫 文件名匹配：无法从文件名解析剧集信息")
+        show_message("无法解析剧集信息，请手动搜索...", 5)
         mp.commandv("script-message", "auto_load_fallback")
-        msg.error("无法解析剧集信息")
         return
     end
 
-    if title:match("OVA") or title:match("OAD") then
+    msg.info("🔁 文件名匹配启动：开始搜索弹幕库...")
+    msg.verbose(("🔁 文件名匹配：开始搜索 (title=%s season=%s ep=%s)")
+        :format(tostring(title), tostring(season_num), tostring(episode_num)))
+    show_message("文件名匹配：搜索剧集中...", 15)
+    if title and (title:match("OVA") or title:match("OAD")) then
         anime_type = "ova"
     end
 
@@ -301,6 +311,9 @@ local function match_anime()
         if #local_candidates == 1 then
             matched = true
             local a = local_candidates[1]
+            msg.info(("✅ 文件名匹配成功：唯一候选 %s (bangumiId=%s)")
+                :format(tostring(a.animeTitle), tostring(a.bangumiId)))
+            show_message("文件名匹配成功，正在拉取弹幕...", 5)
             match_episode(a.animeTitle, a.bangumiId, episode_num, server)
             if cancel_fn then pcall(cancel_fn) end
             return
@@ -328,7 +341,9 @@ local function match_anime()
             end
             if best_match and best_score >= 0.75 then
                 matched = true
-                msg.info(("模糊匹配选中: %s (score=%.2f)"):format(best_match.animeTitle, best_score))
+                show_message("文件名匹配成功，正在拉取弹幕...", 5)
+                msg.info(("✅ 文件名匹配成功：模糊匹配 %s (score=%.2f)")
+                    :format(tostring(best_match.animeTitle), best_score))
                 match_episode(best_match.animeTitle, best_match.bangumiId, episode_num, server)
                 if cancel_fn then pcall(cancel_fn) end
                 return
@@ -339,89 +354,268 @@ local function match_anime()
 
     local function final_cb()
         if not matched then
+            show_message("文件名匹配失败，请手动搜索...", 5)
+            msg.warn("⚠️ 文件名匹配失败：所有服务器均未找到合适结果")
             mp.commandv("script-message", "auto_load_fallback")
-            msg.info("没有找到合适的匹配结果")
         end
     end
 
-    cancel_fn = parallel_requests(servers, build_args, per_response, final_cb, { concurrency = 5, per_request_timeout = 60 })
+    cancel_fn = parallel_requests(servers, build_args, per_response, final_cb,
+        { concurrency = 5, per_request_timeout = 60 })
 end
 
--- 执行哈希匹配获取弹幕
-local function match_file(file_path, file_name, callback)
-    -- 计算文件哈希
-    local hash = nil
-    local file_info = utils.file_info(file_path)
-    if file_info and file_info.size >= 16 * 1024 * 1024 then
-        local file, error = io.open(normalize(file_path), 'rb')
-        if file and not error then
-            local m = MD5.new()
-            for _ = 1, 16 * 1024 do
-                local content = file:read(1024)
-                if not content then
-                    break
-                end
-                m:update(content)
+-- 尝试通过哈希值匹配anime库（哈希值统一由 worker.lua 异步计算）
+local function match_file(file_path, file_name, callback, session)
+    msg.info("🔁 哈希匹配：开始计算视频 hash 值...")
+    msg.verbose(("⚙️ 哈希匹配：session=%d current=%d")
+        :format(session, match_session))
+
+    -- 哈希匹配使用的假哈希（hash 不可用时降级占位，API 仍按 hashAndFileName 处理）
+    local FAKE_HASH = "a1b2c3d4e5f67890abcd1234ef567890"
+
+    -- 调用异步 hash_client.request 函数获取 hash 值，再在返回函数中处理
+    hash_client.request(normalize(file_path), function(hash)
+        -- ── 会话过期校验 ──
+        if session ~= match_session then
+            msg.verbose(("⚠️ 哈希匹配会话已过期(session=%d current=%d)，旧匹配链作废")
+                :format(session, match_session))
+            return
+        end
+
+        -- ── 哈希状态判定与日志 ──
+        local hash_ok = (type(hash) == "string" and #hash == 32)
+        if not hash_ok then
+            msg.warn(("⚠️ 哈希匹配：hash 计算失败(得到 %s)，降级为假哈希 + 文件名匹配"):format(tostring(hash)))
+            msg.warn("   计算失败可能的降级原因: worker 未就绪 / 启动超时 / 计算超时 / 文件不可读")
+            show_message("哈希获取计算失败，回退文件名匹配", 5)
+        end
+
+        -- ── 构造 fileName ──
+        local title, season_num, episode_num = parse_title()
+        local has_title = (type(title) == "string" and title ~= "")
+        local effective_name
+        if has_title and episode_num then
+            if season_num then
+                effective_name = title .. " S" .. season_num .. "E" .. episode_num
+            else
+                effective_name = title .. " E" .. episode_num
             end
-            file:close()
-            hash = m:finish()
-        end
-    end
-
-    if hash then msg.info('hash:', hash) end
-
-    local title, season_num, episode_num = parse_title()
-    if title and episode_num then
-        if season_num then
-            file_name = title .. " S" .. season_num .. "E" .. episode_num
+            msg.verbose(("视频标题解析: title=%s season=%s ep=%s → fileName=%s")
+                :format(title, tostring(season_num), tostring(episode_num), effective_name))
+        elseif has_title then
+            effective_name = title
+            msg.verbose(("视频标题解析仅得 title=%s（无集数），保留 fileName=%s")
+                :format(title, effective_name))
         else
-            file_name = title .. " E" .. episode_num
+            effective_name = file_name
+            msg.verbose(("视频标题解析失败，沿用原始 fileName=%s")
+                :format(tostring(effective_name)))
         end
+
+        if not effective_name or effective_name == "" then
+            msg.error("🚫 无法构造 fileName 且无 fallback 名，终止匹配")
+            if callback then pcall(callback, "fileName 为空") end
+            return
+        end
+
+        -- ── 服务器准备 ──
+        local servers = get_api_server_list(options.api_server)
+        msg.info(("🔁 哈希匹配：向 %d 个 api_server 并发查询 (hash_ok=%s)")
+            :format(#servers, tostring(hash_ok)))
+        if #servers == 0 then
+            msg.error("🚫 api_server 列表为空，无法匹配，请检查配置")
+            show_message("api_server 列表为空，请检查配置", 3)
+            if callback then pcall(callback, "api_server 为空") end
+            return
+        end
+        for i, s in ipairs(servers) do
+            msg.verbose(("哈希匹配 server[%d] = %s"):format(i, tostring(s)))
+        end
+
+        -- ── 并发匹配 ──
+        local matched = false
+        local cancel_fn = nil
+        local responded_count = 0
+        local last_error = nil
+
+
+        local function build_args(server)
+            local url = server .. "/api/v2/match"
+            local body = {
+                fileName = effective_name,
+                fileHash = hash_ok and hash or FAKE_HASH,
+                matchMode = "hashAndFileName",
+            }
+            msg.verbose(("🚫 哈希匹配：POST %s  body=%s")
+                :format(url, utils.format_json(body)))
+            return make_danmaku_request_args("POST", url,
+                { ["Content-Type"] = "application/json" },
+                body)
+        end
+
+
+        local function per_response(server, err, out)
+            if matched then return end
+            responded_count = responded_count + 1
+
+            if err then
+                last_error = err
+                msg.warn(("🚫 哈希匹配：server=%s 请求失败: %s")
+                    :format(tostring(server), tostring(err)))
+                return
+            end
+            if not out or out == "" then
+                msg.warn(("🚫 哈希匹配：server=%s 返回空响应")
+                    :format(tostring(server)))
+                return
+            end
+            local data = utils.parse_json(out)
+            if not data then
+                msg.warn(("🚫 哈希匹配：server=%s JSON 解析失败 (前 120 字符): %s")
+                    :format(tostring(server), tostring(out):sub(1, 120)))
+                return
+            end
+            if data.errorCode and tonumber(data.errorCode) ~= 0 then
+                last_error = data.errorMessage or ("errorCode=" .. tostring(data.errorCode))
+                msg.warn(("🚫 哈希匹配：server=%s 服务端错误 code=%s msg=%s")
+                    :format(tostring(server), tostring(data.errorCode), tostring(data.errorMessage)))
+                return
+            end
+            if not data.isMatched then
+                msg.verbose(("🚫 哈希匹配：server=%s 未命中 (isMatched=%s matchMode=%s errorCode=%s)")
+                    :format(tostring(server), tostring(data.isMatched),
+                        tostring(data.matchMode), tostring(data.errorCode)))
+                return
+            end
+            local first = data.matches and data.matches[1]
+            if not first or not first.episodeId then
+                msg.warn(("🚫 哈希匹配：server=%s 返回 isMatched=true 但 matches 无效: %s")
+                    :format(tostring(server), utils.format_json(data.matches or {})))
+                return
+            end
+
+            -- ── 成功 ──
+            matched = true
+            DANMAKU.anime = first.animeTitle
+            DANMAKU.episode = first.episodeTitle
+            msg.info(("✅ 哈希匹配成功：episodeId=%s @ %s")
+                :format(tostring(first.episodeId), tostring(server)))
+            msg.info(("    animeTitle=%s  episodeTitle=%s  matchMode=%s")
+                :format(tostring(first.animeTitle), tostring(first.episodeTitle), tostring(data.matchMode)))
+            msg.info("🔁 弹幕加载：开始从获取构造的URL源拉取弹幕数据...")
+            show_message("哈希匹配成功，正在拉取弹幕...", 5)
+
+            set_episode_id(first.episodeId, nil, server)
+            if cancel_fn then pcall(cancel_fn) end
+            if callback then pcall(callback) end
+        end
+
+        local function final_cb()
+            if matched then return end
+
+            local detail
+            if responded_count == 0 then
+                detail = "所有服务器均无响应(超时或网络错误)"
+                msg.error("哈希匹配：" .. detail .. " (共 " .. #servers .. " 个)")
+            else
+                detail = ("%d/%d 个服务器已响应，但均未命中")
+                    :format(responded_count, #servers)
+                msg.warn("⚠️ 哈希匹配：" .. detail)
+            end
+            if last_error then
+                msg.warn("⚠️ 哈希匹配-最后一次错误: " .. tostring(last_error))
+            end
+
+            show_message("哈希匹配未命中，回退文件名匹配...", 5)
+            if callback then pcall(callback, "⚠️ 没有找到 hash 匹配的剧集: " .. detail) end
+        end
+
+        cancel_fn = parallel_requests(servers, build_args, per_response, final_cb,
+            { concurrency = 5, per_request_timeout = 60 })
+    end)
+end
+
+-- 尝试获取弹幕库URL
+--   1.通过文件前 16M 的 hash 值进行弹幕匹配；
+--   2.失败则回退解析文件名获取弹幕；
+function match_danmaku(file_name, file_path)
+    -- 会话计数：文件切换后旧匹配链作废；取消其他文件的在途哈希请求（同文件的保留，供合并）
+    match_session = match_session + 1
+    local session = match_session
+    hash_client.cancel_other_files(file_path)
+
+    if is_protocol(file_path) then
+        set_danmaku_button()
+        local temp_file = "temp-" .. PID .. ".mp4"
+        local temp_path = utils.join_path(DANMAKU_PATH, temp_file)
+        show_message("执行哈希匹配获取弹幕（网络流）...", 15)
+        msg.info("🔁 哈希匹配（网络流）：开始下载前 16MB 用于文件指纹")
+        msg.verbose("    URL: " .. tostring(file_path))
+        msg.verbose("    →  " .. tostring(temp_path))
+        local arg = {
+            "curl",
+            "--connect-timeout", "10",
+            "--max-time", "30",
+            "--range", "0-16777215",
+            "--user-agent", options.user_agent,
+            "--output", temp_path,
+            "-L",
+            file_path,
+        }
+        if options.proxy ~= "" then
+            table.insert(arg, '-x')
+            table.insert(arg, options.proxy)
+        end
+
+        call_cmd_async(arg, function(error)
+            if error then
+                msg.error("🚫 哈希匹配（网络流）：下载前 16MB 失败: " .. tostring(error))
+                show_message("哈希匹配：下载失败，尝试文件名匹配...", 5)
+                match_anime()
+                return
+            end
+
+            -- 文件存在性/大小检查，避免 curl 静默截断
+            local info = temp_path and utils.file_info(temp_path)
+            if not (info and info.is_file) or (info.size or 0) == 0 then
+                msg.warn("⚠️ 哈希匹配（网络流）：临时文件不存在或为空，跳过哈希")
+                show_message("哈希匹配：下载文件为空，尝试文件名匹配...", 5)
+                match_anime()
+                return
+            end
+            msg.info(string.format("🔁 哈希匹配（网络流）：已下载 %d 字节，开始计算指纹", info.size))
+
+            match_file(temp_path, file_name, function(err)
+                if err then
+                    msg.error("🚫 " .. tostring(err))
+                    msg.info("尝试通过解析文件名获取弹幕")
+                    match_anime()
+                end
+            end, session)
+        end)
     else
-        file_name = title
-    end
-
-    local servers = get_api_server_list(options.api_server)
-
-    local matched = false
-    local cancel_fn = nil
-
-    local function build_args(server)
-        local url = server .. "/api/v2/match"
-        return make_danmaku_request_args("POST", url, { ["Content-Type"] = "application/json" }, {
-            fileName = file_name,
-            fileHash = hash or "a1b2c3d4e5f67890abcd1234ef567890",
-            matchMode = "hashAndFileName"
-        })
-    end
-
-    local function per_response(server, err, out)
-        if matched then return end
-        if err then
-            msg.debug(("match failed for %s: %s"):format(server, tostring(err)))
+        local dir = get_parent_directory(file_path)
+        local excluded_path = utils.parse_json(options.excluded_path)
+        if PLATFORM == "windows" then
+            for i, p in pairs(excluded_path) do
+                excluded_path[i] = p:gsub("/", "\\")
+            end
+        end
+        if contains_any(excluded_path, dir) then
+            msg.info("🔁 哈希匹配（本地）：视频目录命中 excluded_path，跳过哈希计算匹配")
+            show_message("路径被排除，尝试通过解析文件名获取弹幕", 5)
+            match_anime()
             return
         end
-        local data = utils.parse_json(out)
-        if not data or not data.isMatched then
-            return
-        end
-        matched = true
-        DANMAKU.anime = data.matches[1].animeTitle
-        DANMAKU.episode = data.matches[1].episodeTitle
-
-        set_episode_id(data.matches[1].episodeId, nil, server)
-        if cancel_fn then pcall(cancel_fn) end
-        if callback then pcall(callback) end
+        show_message("执行哈希匹配获取弹幕（本地）...", 15)
+        match_file(file_path, file_name, function(err)
+            if err then
+                msg.error("🚫 " .. tostring(err))
+                msg.info("尝试通过解析文件名获取弹幕")
+                match_anime()
+            end
+        end, session)
     end
-
-    local function final_cb()
-        if not matched then
-            mp.commandv("script-message", "auto_load_fallback")
-            callback("没有找到hash匹配的剧集")
-        end
-    end
-
-    cancel_fn = parallel_requests(servers, build_args, per_response, final_cb, { concurrency = 5, per_request_timeout = 60 })
 end
 
 -- 异步获取弹幕数据
@@ -497,7 +691,7 @@ function handle_fetched_danmaku(data, url, from_menu)
                 DANMAKU.sources[url] = {from = "api_server"}
             end
             show_message("该集弹幕内容为空，结束加载", 3)
-            msg.info("该集弹幕内容为空，结束加载")
+            msg.warn("⚠️ 弹幕源获取：该集弹幕内容为空")
             if not from_menu then
                 mp.commandv("script-message", "auto_load_fallback")
             end
@@ -506,8 +700,8 @@ function handle_fetched_danmaku(data, url, from_menu)
         save_danmaku_data(data["comments"], url, "api_server")
         load_danmaku(from_menu)
     else
-        show_message("无数据", 3)
-        msg.info("无数据")
+        msg.warn("⚠️ 弹幕源获取：响应无 data.comments")
+        show_message("弹幕源获取：无数据", 3)
         if not from_menu then
             mp.commandv("script-message", "auto_load_fallback")
         end
@@ -677,68 +871,4 @@ function save_danmaku_to_list(comments)
     end
 
     return danmaku_list
-end
-
--- 通过文件前 16M 的 hash 值进行弹幕匹配
-function get_danmaku_with_hash(file_name, file_path)
-    if type(MD5) ~= "table" or not MD5.sum then
-        msg.warn("MD5 模块不支持 Lua 5.1，回退到文件名匹配")
-        match_anime()
-        return
-    end
-    if is_protocol(file_path) then
-        set_danmaku_button()
-        local temp_file = "temp-" .. PID .. ".mp4"
-        local arg = {
-            "curl",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "30",
-            "--range",
-            "0-16777215",
-            "--user-agent",
-            options.user_agent,
-            "--output",
-            utils.join_path(DANMAKU_PATH, temp_file),
-            "-L",
-            file_path,
-        }
-
-        if options.proxy ~= "" then
-            table.insert(arg, '-x')
-            table.insert(arg, options.proxy)
-        end
-
-        call_cmd_async(arg, function(error)
-            file_path = utils.join_path(DANMAKU_PATH, temp_file)
-
-            match_file(file_path, file_name, function(error)
-                if error then
-                    msg.error(error)
-                    msg.info("尝试通过解析文件名获取弹幕")
-                    match_anime()
-                end
-            end)
-        end)
-    else
-        local dir = get_parent_directory(file_path)
-        local excluded_path = utils.parse_json(options.excluded_path)
-        if PLATFORM == "windows" then
-            for i, path in pairs(excluded_path) do
-                excluded_path[i] = path:gsub("/", "\\")
-            end
-        end
-        if contains_any(excluded_path, dir) then
-            match_anime()
-            return
-        end
-        match_file(file_path, file_name, function(error)
-            if error then
-                msg.error(error)
-                msg.info("尝试通过解析文件名获取弹幕")
-                match_anime()
-            end
-        end)
-    end
 end
