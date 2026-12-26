@@ -47,6 +47,9 @@ options = {
     merge_fontsize_max = 100,
     -- 指定弹幕关联历史记录文件的路径，支持绝对路径和相对路径
     history_path = "~~/danmaku-history.json",
+    -- 是否将自动匹配/手动从 API 搜索得到的 episodeId 写入历史记录。
+    -- 关闭后只保存手动添加的 URL 源，避免公共 API 实例的临时 episodeId 失效后继续被历史记录使用
+    save_auto_history = true,
     -- 指定弹幕搜索历史记录文件的路径，支持绝对路径和相对路径。留空禁用搜索历史功能
     search_history_path = "~~/danmaku-search-history.json",
     -- 搜索历史最多保留的条数，小于 1 表示不限制

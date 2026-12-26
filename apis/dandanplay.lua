@@ -49,7 +49,9 @@ function set_episode_id(input, from_menu, api_server)
     DANMAKU.api_server = selected_server
 
     local episodeId = tonumber(input)
-    write_history(episodeId, selected_server)
+    if options.save_auto_history then
+        write_history(episodeId, selected_server)
+    end
     set_danmaku_button()
     fetch_danmaku(episodeId, from_menu, selected_server)
 end

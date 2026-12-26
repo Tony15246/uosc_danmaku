@@ -40,7 +40,9 @@ local function load_extra_danmaku(url, episode, number, class, id, site, title, 
         number = tonumber(number),
         episodenum = tonumber(episode),
     }
-    write_history()
+    if options.save_auto_history then
+        write_history()
+    end
     add_danmaku_source(play_url, true)
 end
 
@@ -491,7 +493,9 @@ mp.register_script_message("get-extra-event", function(cat, id, playlink, source
         DANMAKU.anime = title .. " (" .. year .. ")"
         DANMAKU.episode = "电影"
         DANMAKU.source = source_id
-        write_history()
+        if options.save_auto_history then
+            write_history()
+        end
         add_danmaku_source(playlink, true)
     else
         get_details(cat, id, source_id, title, year)

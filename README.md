@@ -1131,6 +1131,36 @@ history_path=/path/to/your/danmaku-history.json
 
 <details>
 <summary>
+save_auto_history
+
+> 是否将自动匹配的剧集写入历史记录
+
+</summary>
+
+### save_auto_history
+
+#### 功能说明
+
+控制是否把自动匹配以及手动从弹幕 API 搜索得到的 `episodeId` 写入 `danmaku-history.json`。默认开启，保持原有的“自动加载上次匹配弹幕”行为。
+
+关闭后：
+
+- 自动匹配和手动从弹幕 API 搜索的剧集不会被保存，下次播放会重新匹配；
+- 手动添加的 URL 源（B站、爱优腾、360kan 等）仍会正常保存并自动加载；
+- 适合使用公共弹幕 API 的场景：部分公共实例重启或切换后 `episodeId` 会变化，历史记录中的旧 ID 会失效。
+
+#### 使用方法
+
+```
+save_auto_history=no
+```
+
+</details>
+
+---
+
+<details>
+<summary>
 search_history_path
 
 > 指定弹幕搜索历史记录文件路径
