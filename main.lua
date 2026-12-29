@@ -616,7 +616,7 @@ function load_danmaku_for_url(path)
         addon_danmaku(dir, false)
         return
     end
-    get_danmaku_with_hash(filename, path)
+    match_anime()
     addon_danmaku()
 end
 
@@ -667,13 +667,13 @@ function auto_load_danmaku(path, dir, filename, number)
                             history_extra.title, history_extra.year, history_extra.number, episodenum)
                     end
                 else
-                    get_danmaku_with_hash(filename, path)
+                    match_anime()
                 end
             else
-                get_danmaku_with_hash(filename, path)
+                match_anime()
             end
         else
-            get_danmaku_with_hash(filename, path)
+            match_anime()
         end
     end
 end
