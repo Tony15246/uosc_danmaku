@@ -372,11 +372,7 @@ local function match_file(file_path, file_name, callback)
 
     local title, season_num, episode_num = parse_title()
     if title and episode_num then
-        if season_num then
-            file_name = title .. " S" .. season_num .. "E" .. episode_num
-        else
-            file_name = title .. " E" .. episode_num
-        end
+        file_name = title .. " S" .. (season_num or "1") .. "E" .. episode_num
     else
         file_name = title
     end
