@@ -66,6 +66,30 @@ latest_menu_anime = ""
 local active_request_cancel = nil
 local active_request_type = nil
 local request_cancelled = false
+local current_result_menu = nil
+
+local function cancel_result_menu()
+    local menu = current_result_menu
+    current_result_menu = nil
+    if menu and menu.cancel then menu.cancel() end
+end
+
+-- 安排时绑定菜单身份。替换后，即使旧输入框稍后才提交或关闭，也不能影响新请求。
+function schedule_menu_select(items, default_item, request, on_open)
+    cancel_result_menu()
+    local menu = { request = request }
+    current_result_menu = menu
+    menu.cancel = add_playback_timeout(0.1, function()
+        if current_result_menu ~= menu then return end
+        menu.cancel = nil
+        if menu.request ~= active_request_cancel then
+            current_result_menu = nil
+            return
+        end
+        if on_open then on_open() end
+        open_menu_select(items, nil, default_item, menu)
+    end)
+end
 
 -- 如果 latest_menu_anime 中存在首项为加载占位，移除它（兼容完整 menu props 或 items 数组）
 local function strip_loading_from_latest_menu_anime()
@@ -96,6 +120,7 @@ local function perform_cancel_active_request(expected_type)
     if expected_type and active_request_type and tostring(expected_type) ~= tostring(active_request_type) then
         return
     end
+    cancel_result_menu()
     if active_request_cancel then
         request_cancelled = true
         strip_loading_from_latest_menu_anime()
@@ -112,6 +137,7 @@ local playback_menus = {
 }
 
 mp.add_hook("on_unload", 50, function()
+    cancel_result_menu()
     -- 任务由 cancel_all_async 统一取消，清掉菜单保存的句柄和上一集的搜索结果。
     if uosc_available then
         -- 请求完成后仍可能停留在结果菜单。
@@ -148,7 +174,7 @@ local function make_handle_response(ctx)
             if request_cancelled then return end
             if ctx.rendered then return end
             ctx.rendered = true
-            if ctx.cancel_popup then ctx.cancel_popup() end
+            cancel_result_menu()
             active_request_cancel, active_request_type = nil, nil
 
             local final_items = {}
@@ -188,11 +214,7 @@ local function make_handle_response(ctx)
                 latest_menu_anime = utils.format_json(final_items)
                 if input_loaded then
                     input.terminate()
-                    active_request_type = ctx.menu_type
-                    active_request_cancel = add_playback_timeout(0.1, function()
-                        active_request_cancel, active_request_type = nil, nil
-                        open_menu_select(final_items)
-                    end)
+                    schedule_menu_select(final_items)
                 end
             end
         end
@@ -269,10 +291,8 @@ local function make_handle_response(ctx)
                 ctx.first_opened.val = true
                 show_message("", 0)
                 input.terminate()
-                ctx.cancel_popup = add_playback_timeout(0.1, function()
-                    if ctx.rendered then return end
+                schedule_menu_select(display_items, nil, active_request_cancel, function()
                     latest_menu_anime = utils.format_json(display_items)
-                    open_menu_select(display_items)
                 end)
             end
         end
@@ -286,6 +306,7 @@ end
 
 -- 打开番剧数据匹配菜单
 function get_animes(query, filter_note)
+    perform_cancel_active_request()
     local encoded_query = url_encode(query)
     local all_metas = get_api_server_list(options.api_server, true)
     local server_hint = ""
@@ -382,15 +403,13 @@ function get_animes(query, filter_note)
         if ctx.render_final then pcall(ctx.render_final) end
     end, { concurrency = 5, per_request_timeout = 60 })
     if not ctx.rendered then
-        active_request_cancel = function()
-            if ctx.cancel_popup then ctx.cancel_popup() end
-            cancel_fn()
-        end
+        active_request_cancel = cancel_fn
         active_request_type = menu_type
     end
 end
 
 function get_episodes(animeTitle, bangumiId, api_server)
+    perform_cancel_active_request()
     local url = api_server .. "/api/v2/bangumi/" .. bangumiId
     local items = {}
 
@@ -527,9 +546,7 @@ function get_episodes(animeTitle, bangumiId, api_server)
         elseif input_loaded then
             show_message("", 0)
             input.terminate()
-            add_playback_timeout(0.1, function()
-                open_menu_select(items, nil, episode_index)
-            end)
+            schedule_menu_select(items, episode_index)
         end
     end)
 end
@@ -582,8 +599,14 @@ function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_
     return json_props
 end
 
-function open_menu_select(menu_items, is_time, default_item)
-    local request_at_open = active_request_cancel
+function open_menu_select(menu_items, is_time, default_item, menu)
+    local function finish_menu()
+        if not menu then return true end
+        if current_result_menu ~= menu or menu.request ~= active_request_cancel then return false end
+        perform_cancel_active_request()
+        return true
+    end
+
     local item_titles, item_values = {}, {}
     for i, v in ipairs(menu_items) do
         item_titles[i] = is_time and "[" .. v.hint .. "] " .. v.title or
@@ -596,8 +619,8 @@ function open_menu_select(menu_items, is_time, default_item)
         items = item_titles,
         default_item = default_item,
         submit = function(id)
+            if not finish_menu() then return end
             input.terminate()
-            perform_cancel_active_request()
             local v = item_values[id]
             if type(v) == 'table' then
                 mp.commandv(unpack(v))
@@ -606,11 +629,9 @@ function open_menu_select(menu_items, is_time, default_item)
             end
         end,
         closed = function()
-            -- 中途结果关闭时，最终结果或下一轮搜索可能已接管请求。
-            if request_at_open ~= active_request_cancel then return end
+            if not finish_menu() then return end
             show_message("", 0)
             input.terminate()
-            perform_cancel_active_request()
         end,
     })
 end
@@ -1861,12 +1882,12 @@ end)
 -- 注册函数给 uosc 按钮使用
 register_menu_message("search-anime-event", 1, function(query)
     record_search_history(query)
-    perform_cancel_active_request()
     if uosc_available then
         mp.commandv("script-message-to", "uosc", "close-menu", "menu_danmaku")
     end
     local name, class = query:match("^(.-)%s*|%s*(.-)%s*$")
     if name and class then
+        perform_cancel_active_request()
         query_extra(name, class)
         return
     end
@@ -1883,7 +1904,6 @@ end)
 
 mp.register_script_message("search-episodes-event", function(animeTitle, bangumiId, api_server, generation)
     if is_stale_playback_message(generation) then return end
-    perform_cancel_active_request()
     if uosc_available then
         mp.commandv("script-message-to", "uosc", "close-menu", "menu_anime")
     end
@@ -1928,9 +1948,7 @@ mp.register_script_message("open-latest-menu-anime", function(_, generation)
         mp.commandv("script-message-to", "uosc", "open-menu", latest_menu_anime)
     elseif input_loaded then
         show_message("", 0)
-        add_playback_timeout(0.1, function()
-            open_menu_select(utils.parse_json(latest_menu_anime))
-        end)
+        schedule_menu_select(utils.parse_json(latest_menu_anime))
     end
 end)
 

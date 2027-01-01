@@ -339,9 +339,7 @@ function get_details(class, id, site, title, year, number, episodenum)
             update_menu_uosc(menu_type, menu_title, items, footnote)
         elseif not episodenum then
             show_message("", 0)
-            add_playback_timeout(0.1, function()
-                open_menu_select(items)
-            end)
+            schedule_menu_select(items)
         end
     else
         local message = "无结果"
@@ -419,9 +417,7 @@ local function search_query(query, class, menu)
             latest_menu_anime = update_menu_uosc(menu.type, menu.title, items, menu.footnote, menu.cmd, query)
         else
             show_message("", 0)
-            add_playback_timeout(0.1, function()
-                open_menu_select(items)
-            end)
+            schedule_menu_select(items)
         end
     else
         local message = "无结果"
