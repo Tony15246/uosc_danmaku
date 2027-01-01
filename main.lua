@@ -768,6 +768,7 @@ mp.register_script_message("danmaku-delay", function(...)
     local commands = {...}
     local delay_str, time_str = commands[1], commands[2]
     local source_arg = commands[3]
+    if is_stale_playback_message(commands[4]) then return end
     local dly = parse_delay_input(delay_str)
     local time = time_str and tonumber(time_str)
     if type(dly) ~= "number" then

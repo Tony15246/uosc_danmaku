@@ -444,7 +444,7 @@ function query_extra(name, class)
         title = "在此处输入番剧名称",
         footnote = "使用enter或ctrl+enter进行搜索"
     }
-    menu.cmd = { "script-message-to", mp.get_script_name(), "search-anime-event" }
+    menu.cmd = { "script-message-to", mp.get_script_name(), "uosc-search-anime-event", tostring(get_async_generation()) }
     if uosc_available then
         update_menu_uosc(menu.type, menu.title, message, menu.footnote, menu.cmd, name, "spinner")
     else
