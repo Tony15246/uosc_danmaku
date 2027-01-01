@@ -549,8 +549,24 @@ local function get_save_danmaku_output(path, filename)
     return utils.join_path(dir, filename .. ".xml")
 end
 
+local function has_savable_danmaku()
+    if not DANMAKU or not DANMAKU.sources then
+        return false
+    end
+    for _, source in pairs(DANMAKU.sources) do
+        if not source.blocked and source.data and #source.data > 0 then
+            return true
+        end
+    end
+    return false
+end
+
 -- 视频播放时保存弹幕
 function save_danmaku(not_forced)
+    if not_forced and not has_savable_danmaku() then
+        msg.verbose("弹幕内容为空，跳过自动保存")
+        return
+    end
     local path = mp.get_property("path")
     local filename = is_protocol(path) and mp.get_property("media-title") or mp.get_property('filename/no-ext')
     local danmaku_out = get_save_danmaku_output(path, filename)
@@ -601,7 +617,7 @@ function load_danmaku_for_url(path)
         addon_danmaku(dir, false)
         return
     end
-    get_danmaku_with_hash(filename, path)
+    match_anime()
     addon_danmaku()
 end
 
@@ -652,13 +668,13 @@ function auto_load_danmaku(path, dir, filename, number)
                             history_extra.title, history_extra.year, history_extra.number, episodenum)
                     end
                 else
-                    get_danmaku_with_hash(filename, path)
+                    match_anime()
                 end
             else
-                get_danmaku_with_hash(filename, path)
+                match_anime()
             end
         else
-            get_danmaku_with_hash(filename, path)
+            match_anime()
         end
     end
 end

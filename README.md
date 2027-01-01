@@ -83,6 +83,7 @@
   - [设置弹幕延迟（可选）](#设置弹幕延迟可选)
   - [保存当前视频弹幕（可选）](#保存当前视频弹幕可选)
   - [清空当前视频关联的弹幕源（可选）](#清空当前视频关联的弹幕源可选)
+  - [显示当前弹幕数量（可选）](#显示当前弹幕数量可选)
   - [检查脚本更新（可选）](#检查脚本更新可选)
 - [可配置选项（可选）](#可配置选项可选)
   - [弹幕加载相关](#弹幕加载相关)
@@ -357,6 +358,21 @@ key script-message immediately_save_danmaku
 
 ```
 key script-message clear-source
+```
+
+</details>
+
+<details>
+<summary>显示当前弹幕数量</summary>
+
+> #### 显示当前弹幕数量（可选）
+
+在视频播放时，把当前已加载的弹幕条数以 OSD 消息形式显示出来；若已匹配到番剧，会一并显示匹配到的番剧名与集数。若当前没有弹幕数据，会提示「comments无数据」而不是报错。
+
+想要通过快捷键使用此功能，请添加类似下面的配置到 `input.conf`中。对应的脚本消息为 `show_danmaku_count`。
+
+```
+key script-message show_danmaku_count
 ```
 
 </details>
@@ -653,9 +669,11 @@ merge_tolerance
 
 #### 功能说明
 
-指定合并重复弹幕的时间间隔的容差值，单位为秒。默认值: -1，表示禁用
+将短时间内重复出现的弹幕合成一条, 默认关闭 (`-1`). 设为非负数时, 以第一条弹幕出现时间作为起点, 合并时间窗口内的重复弹幕, 单位为秒.
 
-当值设为0时会合并同一时间相同内容的弹幕，值大于0时会合并指定秒数误差内的相同内容的弹幕
+默认要求弹幕正文和类型相同, 颜色相近. 比较正文时, 忽略全半角, 空格数量的差异. 设 `merge_without_style=yes` 则忽略弹幕类型颜色等差异.
+
+开启 [同屏上限](#max_screen_danmaku) 后, 先合并重复弹幕, 再限制条数. 若 `merge_tolerance` ≤ 0, 就按滚动弹幕的显示时长 (`scrolltime`) 作为合并窗口.
 
 #### 使用方法
 
@@ -664,6 +682,51 @@ merge_tolerance
 ```
 merge_tolerance=1
 ```
+
+以第一条「测试弹幕」为起点, 合并1秒内重复出现的「测试弹幕」. 以下配置按需添加:
+
+- **刷屏弹幕合并窗口**  `merge_reaction_tolerance=3`, 可将 3 秒内的「666」和「66666」等同类刷屏弹幕合并. 默认值 `-1` 沿用普通弹幕的合并规则.
+- **计数显示阈值** `merge_count_threshold` 默认为 `3` (N ≥ 2). 低于阈值显示原文, 大于等于显示「测试弹幕 × N」.
+
+</details>
+
+---
+
+<details>
+<summary>
+crowd_shrink
+
+> 滚动弹幕拥挤时缩小新弹幕字号
+
+</summary>
+
+### crowd_shrink
+
+#### 功能说明
+
+根据滚动弹幕拥挤程度缩小新弹幕的字号. 默认关闭. 分两档:
+
+- 达到弹幕显示区域高度的 60% 时, 新弹幕缩到原字号的 90%.
+- 达到 80% 时, 新弹幕缩到原字号的 80%.
+
+#### 使用方法
+
+在 mpv 配置目录的 `script-opts/uosc_danmaku.conf` 中加入以下配置:
+
+```
+crowd_shrink=yes
+```
+
+可自定义各档的触发阈值和字号比例
+
+```
+crowd_shrink_threshold_medium=0.60
+crowd_shrink_threshold_high=0.80
+crowd_shrink_scale_medium=0.90
+crowd_shrink_scale_high=0.80
+```
+
+所有值均需 0 < N ≤1 . 且 threshold_high > threshold_medium, scale_high ≤ scale_medium.
 
 </details>
 

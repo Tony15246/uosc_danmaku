@@ -258,7 +258,7 @@ local function match_episode(animeTitle, bangumiId, episode_num, api_server)
     end)
 end
 
-local function match_anime()
+function match_anime()
     local anime_type = "tvseries"
     local title, season_num, episode_num = parse_title()
     if not episode_num then
