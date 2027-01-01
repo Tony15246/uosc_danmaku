@@ -260,7 +260,7 @@ function match_anime()
     local anime_type = "tvseries"
     local title, season_num, episode_num = parse_title()
     if not episode_num then
-        mp.commandv("script-message", "auto_load_fallback")
+        mp.commandv("script-message", "auto_load_fallback", tostring(get_async_generation()))
         msg.error("无法解析剧集信息")
         return
     end
@@ -302,7 +302,7 @@ function match_anime()
             matched = true
             local a = local_candidates[1]
             match_episode(a.animeTitle, a.bangumiId, episode_num, server)
-            if cancel_fn then pcall(cancel_fn) end
+            if cancel_fn then cancel_async_safely(cancel_fn) end
             return
         end
         if #local_candidates > 1 and season_num then
@@ -330,7 +330,7 @@ function match_anime()
                 matched = true
                 msg.info(("模糊匹配选中: %s (score=%.2f)"):format(best_match.animeTitle, best_score))
                 match_episode(best_match.animeTitle, best_match.bangumiId, episode_num, server)
-                if cancel_fn then pcall(cancel_fn) end
+                if cancel_fn then cancel_async_safely(cancel_fn) end
                 return
             end
         end
@@ -339,7 +339,7 @@ function match_anime()
 
     local function final_cb()
         if not matched then
-            mp.commandv("script-message", "auto_load_fallback")
+            mp.commandv("script-message", "auto_load_fallback", tostring(get_async_generation()))
             msg.info("没有找到合适的匹配结果")
         end
     end
@@ -410,13 +410,13 @@ local function match_file(file_path, file_name, callback)
         DANMAKU.episode = data.matches[1].episodeTitle
 
         set_episode_id(data.matches[1].episodeId, nil, server)
-        if cancel_fn then pcall(cancel_fn) end
+        if cancel_fn then cancel_async_safely(cancel_fn) end
         if callback then pcall(callback) end
     end
 
     local function final_cb()
         if not matched then
-            mp.commandv("script-message", "auto_load_fallback")
+            mp.commandv("script-message", "auto_load_fallback", tostring(get_async_generation()))
             callback("没有找到hash匹配的剧集")
         end
     end
@@ -499,7 +499,7 @@ function handle_fetched_danmaku(data, url, from_menu)
             show_message("该集弹幕内容为空，结束加载", 3)
             msg.info("该集弹幕内容为空，结束加载")
             if not from_menu then
-                mp.commandv("script-message", "auto_load_fallback")
+                mp.commandv("script-message", "auto_load_fallback", tostring(get_async_generation()))
             end
             return
         end
@@ -509,7 +509,7 @@ function handle_fetched_danmaku(data, url, from_menu)
         show_message("无数据", 3)
         msg.info("无数据")
         if not from_menu then
-            mp.commandv("script-message", "auto_load_fallback")
+            mp.commandv("script-message", "auto_load_fallback", tostring(get_async_generation()))
         end
     end
 end
@@ -632,7 +632,7 @@ function add_danmaku_source_online(query, from_menu)
         save_danmaku_data(data["comments"], query, "user_custom")
         load_danmaku(from_menu)
         -- 取消其他未完成请求
-        if cancel_fn then pcall(cancel_fn) end
+        if cancel_fn then cancel_async_safely(cancel_fn) end
     end
 
     local function final_cb()

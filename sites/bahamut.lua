@@ -43,8 +43,6 @@ function load_danmaku_for_bahamut(path, callback)
         return
     end
     local url = "https://ani.gamer.com.tw/ajax/danmuGet.php"
-    local temp_file = "bahamut-" .. PID .. ".json"
-    local danmaku_json = utils.join_path(DANMAKU_PATH, temp_file)
     local arg = {
         "curl",
         "-X",
@@ -63,8 +61,6 @@ function load_danmaku_for_bahamut(path, callback)
         "Accept: application/json",
         "--header",
         "Authority: ani.gamer.com.tw",
-        "--output",
-        danmaku_json,
         url,
     }
 
@@ -78,20 +74,14 @@ function load_danmaku_for_bahamut(path, callback)
         table.insert(arg, mp.command_native({"expand-path", options.cookie_file}))
     end
 
-    call_cmd_async(arg, function(error)
+    call_cmd_async(arg, function(error, comments_json)
         if error then
             show_message("HTTP 请求失败，打开控制台查看详情", 5)
             msg.error(error)
             callback(false)
             return
         end
-        if not file_exists(danmaku_json) then
-            callback(false)
-            return
-        end
 
-        local comments_json = read_file(danmaku_json)
-        os.remove(danmaku_json)
         local comments = utils.parse_json(comments_json)
         if not comments then
             callback(false)

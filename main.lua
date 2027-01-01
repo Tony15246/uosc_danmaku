@@ -70,7 +70,12 @@ PLATFORM = (function()
     return "linux"
 end)()
 
-local rebuild_convert_timer = nil
+local cancel_rebuild_convert = nil
+
+mp.add_hook("on_unload", 50, function()
+    -- 定时器由 cancel_all_async 取消，此处只释放本地引用。
+    cancel_rebuild_convert = nil
+end)
 
 function get_danmaku_visibility()
     local history_json = read_file(HISTORY_PATH)
@@ -273,16 +278,15 @@ local function set_danmaku_delay(dly, time, specific_source)
     end
 
     -- 防抖：批量重建 ASS 事件并渲染，避免频繁变更导致重复重建
-    if rebuild_convert_timer then
-        rebuild_convert_timer:kill()
-        rebuild_convert_timer = nil
+    if cancel_rebuild_convert then
+        cancel_rebuild_convert()
     end
-    rebuild_convert_timer = mp.add_timeout(0.1, function()
+    cancel_rebuild_convert = add_playback_timeout(0.1, function()
         if convert_danmaku_to_ass_events then
             convert_danmaku_to_ass_events(true)
         end
         render()
-        rebuild_convert_timer = nil
+        cancel_rebuild_convert = nil
     end)
 
     if specific_source then
@@ -764,6 +768,7 @@ mp.register_script_message("danmaku-delay", function(...)
     local commands = {...}
     local delay_str, time_str = commands[1], commands[2]
     local source_arg = commands[3]
+    if is_stale_playback_message(commands[4]) then return end
     local dly = parse_delay_input(delay_str)
     local time = time_str and tonumber(time_str)
     if type(dly) ~= "number" then
@@ -798,11 +803,12 @@ mp.register_script_message("show_danmaku_keyboard", function()
     end
 end)
 
-mp.register_script_message("auto_load_fallback", function()
+mp.register_script_message("auto_load_fallback", function(generation)
+    if is_stale_playback_message(generation) then return end
     if not FALLBACK_TRIGGER and options.auto_fallback_search and COMMENTS == nil then
         FALLBACK_TRIGGER = true
         msg.info("自动加载弹幕失败，自动弹出搜索框")
-        mp.commandv("script-message", "open_search_danmaku_menu")
+        open_input_menu()
     end
 end)
 

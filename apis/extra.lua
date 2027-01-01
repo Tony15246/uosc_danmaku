@@ -329,7 +329,7 @@ function get_details(class, id, site, title, year, number, episodenum)
                     "script-message-to",
                     mp.get_script_name(),
                     "add-extra-event",
-                    ep.url, ep.index, tostring(number), class, id, site, title, year
+                    ep.url, ep.index, tostring(number), class, id, site, title, year, tostring(get_async_generation())
                 },
             })
         end
@@ -339,9 +339,7 @@ function get_details(class, id, site, title, year, number, episodenum)
             update_menu_uosc(menu_type, menu_title, items, footnote)
         elseif not episodenum then
             show_message("", 0)
-            mp.add_timeout(0.1, function()
-                open_menu_select(items)
-            end)
+            schedule_menu_select(items)
         end
     else
         local message = "无结果"
@@ -406,7 +404,7 @@ local function search_query(query, class, menu)
                                 mp.get_script_name(),
                                 "get-extra-event",
                                 item.cat_name, item.en_id, item.playlinks[source_id], source_id,
-                                item.titleTxt, item.year,
+                                item.titleTxt, item.year, tostring(get_async_generation()),
                             },
                         })
                     end
@@ -419,9 +417,7 @@ local function search_query(query, class, menu)
             latest_menu_anime = update_menu_uosc(menu.type, menu.title, items, menu.footnote, menu.cmd, query)
         else
             show_message("", 0)
-            mp.add_timeout(0.1, function()
-                open_menu_select(items)
-            end)
+            schedule_menu_select(items)
         end
     else
         local message = "无结果"
@@ -444,7 +440,7 @@ function query_extra(name, class)
         title = "在此处输入番剧名称",
         footnote = "使用enter或ctrl+enter进行搜索"
     }
-    menu.cmd = { "script-message-to", mp.get_script_name(), "search-anime-event" }
+    menu.cmd = { "script-message-to", mp.get_script_name(), "uosc-search-anime-event", tostring(get_async_generation()) }
     if uosc_available then
         update_menu_uosc(menu.type, menu.title, message, menu.footnote, menu.cmd, name, "spinner")
     else
@@ -478,7 +474,8 @@ function query_extra(name, class)
     end
 end
 
-mp.register_script_message("get-extra-event", function(cat, id, playlink, source_id, title, year)
+mp.register_script_message("get-extra-event", function(cat, id, playlink, source_id, title, year, generation)
+    if is_stale_playback_message(generation) then return end
     if uosc_available then
         mp.commandv("script-message-to", "uosc", "close-menu", "menu_anime")
     end
@@ -498,7 +495,8 @@ mp.register_script_message("get-extra-event", function(cat, id, playlink, source
     end
 end)
 
-mp.register_script_message("add-extra-event", function(url, episode, number, class, id, site, title, year)
+mp.register_script_message("add-extra-event", function(url, episode, number, class, id, site, title, year, generation)
+    if is_stale_playback_message(generation) then return end
     if uosc_available then
         mp.commandv("script-message-to", "uosc", "close-menu", "menu_details")
     end

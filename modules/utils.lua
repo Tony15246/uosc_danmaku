@@ -844,8 +844,10 @@ function number_to_chinese(num)
     return result
 end
 
--- 内部的异步运行计数
+-- 内部的异步运行计数与代际控制
 local async_running_count = 0
+local async_generation = 0
+local active_async_cancels = {}
 
 function mark_async_start()
     async_running_count = async_running_count + 1
@@ -861,21 +863,95 @@ function is_async_running()
     return async_running_count > 0
 end
 
--- 异步执行命令
--- 同时返回 abort 函数，用于取消异步命令
-function call_cmd_async(args, callback)
+function get_async_generation()
+    return async_generation
+end
+
+-- 内部脚本消息携带代际号，兼容未传代际号的外部调用。
+function is_stale_playback_message(generation)
+    return generation ~= nil and tonumber(generation) ~= async_generation
+end
+
+function cancel_async_safely(cancel)
+    local ok, err = pcall(cancel)
+    if not ok then msg.debug("取消异步任务失败: " .. tostring(err)) end
+end
+
+-- 取消当前播放周期内所有未完成的异步任务，并递增代际号以丢弃残留回调
+function cancel_all_async()
+    async_generation = async_generation + 1
+    async_running_count = 0
+
+    local cancels = active_async_cancels
+    active_async_cancels = {}
+    for cancel_fn in pairs(cancels) do
+        cancel_async_safely(cancel_fn)
+    end
+end
+
+-- 一次性定时器，返回取消函数。触发或手动取消时都及时解除注册。
+function add_playback_timeout(delay, fn)
+    local gen = async_generation
+    local timer
+    local function cancel()
+        if not timer then return end
+        active_async_cancels[cancel] = nil
+        timer:kill()
+        timer = nil
+    end
+    timer = mp.add_timeout(delay, function()
+        if not timer or gen ~= async_generation then return end
+        active_async_cancels[cancel] = nil
+        timer = nil
+        fn()
+    end)
+    active_async_cancels[cancel] = true
+    return cancel
+end
+
+-- 异步执行命令，返回取消函数。取消时不调用业务回调；on_killed 为可选参数，用于被 mpv 终止时通知调用方。
+function call_cmd_async(args, callback, on_killed)
+    local gen = async_generation
+    local aborted = false
+    local abort_signal = nil
+
     -- 标记异步开始
     mark_async_start()
 
-    local abort_signal = mp.command_native_async({
+    local function cancel()
+        if aborted then return end
+        aborted = true
+        active_async_cancels[cancel] = nil
+        if abort_signal then
+            mp.abort_async_command(abort_signal)
+        end
+    end
+
+    active_async_cancels[cancel] = true
+
+    abort_signal = mp.command_native_async({
         name = 'subprocess',
         capture_stderr = true,
         capture_stdout = true,
         playback_only = true,
         args = args,
     }, function(success, result, error)
+        active_async_cancels[cancel] = nil
+
+        -- 切集/卸载后直接丢弃过期回调，避免污染新剧集状态或误减新剧集的异步计数
+        if gen ~= async_generation then
+            return
+        end
+
         -- 标记异步结束
         mark_async_end()
+
+        -- 主动取消或被 mpv playback_only 终止时不触发业务回调
+        if aborted then return end
+        if result and result.killed_by_us then
+            if on_killed then on_killed() end
+            return
+        end
 
         if not success or not result or result.status ~= 0 then
             local exit_code = (result and result.status or 'unknown')
@@ -890,57 +966,51 @@ function call_cmd_async(args, callback)
         return callback(nil, json)
     end)
 
-    return function()
-        mp.abort_async_command(abort_signal)
-    end
+    return cancel
 end
 
 local function yield_once()
     local co = coroutine.running()
-    mp.add_timeout(0, function()
+    add_playback_timeout(0, function()
         coroutine.resume(co)
     end)
     coroutine.yield()
 end
 
-local function make_safe_resume(co, timer_ref)
+function await_call_cmd(args, timeout, on_start)
+    local co = coroutine.running()
+    local cancel_timeout
     local resumed = false
 
-    return function(...)
+    local function safe_resume(...)
         if resumed then return end
         resumed = true
-
-        if timer_ref.timer then
-            timer_ref.timer:kill()
-            timer_ref.timer = nil
-        end
+        if cancel_timeout then cancel_timeout() end
 
         local ok, err = coroutine.resume(co, ...)
         if not ok then
             mp.msg.warn("resume failed: " .. tostring(err))
         end
     end
-end
 
-function await_call_cmd(args, timeout, on_start)
-    local co = coroutine.running()
-
-    local timer_ref = { timer = nil }
-    local safe_resume = make_safe_resume(co, timer_ref)
-
-    local abort_fn = call_cmd_async(args, function(err, out)
-        safe_resume(err, out)
+    local abort_fn = call_cmd_async(args, safe_resume, function()
+        safe_resume("cancelled", nil)
     end)
 
-    if on_start and type(on_start) == 'function' then
-        pcall(on_start, abort_fn)
+    local function cancel()
+        if cancel_timeout then cancel_timeout() end
+        cancel_async_safely(abort_fn)
     end
 
     if timeout and type(timeout) == 'number' and timeout > 0 then
-        timer_ref.timer = mp.add_timeout(timeout, function()
-            if abort_fn then pcall(abort_fn) end
+        cancel_timeout = add_playback_timeout(timeout, function()
+            cancel_async_safely(abort_fn)
             safe_resume("timeout", nil)
         end)
+    end
+
+    if type(on_start) == 'function' then
+        pcall(on_start, cancel)
     end
 
     return coroutine.yield()
@@ -962,16 +1032,37 @@ function parallel_requests(servers, build_args_fn, per_response_cb, final_cb, op
     local concurrency = opts.concurrency or 3
     local timeout = opts.per_request_timeout or 10
 
+    local gen = async_generation
     local in_flight_abort = {}
     local in_flight_count = 0
     local aborted = false
     local idx = 1
     local monitor = nil
 
+    local function cancel()
+        -- 重复取消时仍检查 monitor，确保上次未停止的定时器能再次清理。
+        aborted = true
+        active_async_cancels[cancel] = nil
+
+        for i, abort_fn in pairs(in_flight_abort) do
+            cancel_async_safely(abort_fn)
+            in_flight_abort[i] = nil
+        end
+
+        in_flight_count = 0
+
+        if monitor then
+            monitor:kill()
+            monitor = nil
+        end
+    end
+
+    active_async_cancels[cancel] = true
+
     -- worker 协程
     local function worker()
         while true do
-            if aborted then return end
+            if aborted or gen ~= async_generation then return end
 
             local i = idx
             if i > #servers then return end
@@ -981,7 +1072,7 @@ function parallel_requests(servers, build_args_fn, per_response_cb, final_cb, op
             local args = build_args_fn(server)
 
             if not args then
-                if not aborted then
+                if not aborted and gen == async_generation then
                     pcall(per_response_cb, server, "no_args", nil)
                 end
 
@@ -1000,9 +1091,12 @@ function parallel_requests(servers, build_args_fn, per_response_cb, final_cb, op
                     in_flight_count = in_flight_count - 1
                 end
 
-                if aborted then return end
+                if aborted or gen ~= async_generation then return end
 
-                if not ok then
+                if ok and err == "cancelled" then
+                    cancel()
+                    return
+                elseif not ok then
                     pcall(per_response_cb, server, tostring(err), nil)
                 else
                     pcall(per_response_cb, server, err, out)
@@ -1022,10 +1116,14 @@ function parallel_requests(servers, build_args_fn, per_response_cb, final_cb, op
         workers[#workers + 1] = co
     end
 
+    if aborted or gen ~= async_generation then
+        return cancel
+    end
+
     -- monitor（完成检测）
     monitor = mp.add_periodic_timer(0.05, function()
-        if aborted then
-            monitor:kill()
+        if aborted or gen ~= async_generation then
+            cancel()
             return
         end
 
@@ -1033,28 +1131,13 @@ function parallel_requests(servers, build_args_fn, per_response_cb, final_cb, op
         local any_inflight = (in_flight_count > 0)
 
         if all_assigned and not any_inflight then
-            monitor:kill()
+            cancel()
             if final_cb then pcall(final_cb) end
         end
     end)
 
     -- 返回取消函数
-    return function()
-        if aborted then return end
-        aborted = true
-
-        for i, abort_fn in pairs(in_flight_abort) do
-            if abort_fn then pcall(abort_fn) end
-            in_flight_abort[i] = nil
-        end
-
-        in_flight_count = 0
-
-        if monitor then
-            monitor:kill()
-            monitor = nil
-        end
-    end
+    return cancel
 end
 
 
