@@ -35,7 +35,7 @@ local function input_open(cb)
 end
 
 uosc_available = false
-latest_menu_anime = {}
+latest_menu_anime = ""
 local active_request_cancel = nil
 local active_request_type = nil
 local request_cancelled = false
@@ -72,10 +72,28 @@ local function perform_cancel_active_request(expected_type)
     if active_request_cancel then
         request_cancelled = true
         strip_loading_from_latest_menu_anime()
-        pcall(active_request_cancel)
+        cancel_async_safely(active_request_cancel)
         active_request_cancel = nil
         active_request_type = nil
     end
+end
+
+mp.add_hook("on_unload", 50, function()
+    -- 任务由 cancel_all_async 统一取消，清掉菜单保存的句柄和上一集的搜索结果。
+    if uosc_available then
+        -- 请求完成后仍可能停留在结果菜单。
+        local menu_type = active_request_type or mp.get_property_native("user-data/uosc/menu/type")
+        if menu_type == "menu_anime" or menu_type == "menu_episodes" or menu_type == "menu_details" then
+            mp.commandv("script-message-to", "uosc", "close-menu", menu_type)
+        end
+    end
+    request_cancelled = true
+    active_request_cancel, active_request_type = nil, nil
+    latest_menu_anime = ""
+end)
+
+local function cancel_request_command(menu_type)
+    return { "script-message-to", mp.get_script_name(), "cancel-active-request", menu_type, tostring(get_async_generation()) }
 end
 
 local function make_build_args(encoded_query)
@@ -97,6 +115,7 @@ local function make_handle_response(ctx)
             if request_cancelled then return end
             if ctx.rendered then return end
             ctx.rendered = true
+            active_request_cancel, active_request_type = nil, nil
 
             local final_items = {}
             -- 按配置的 server 顺序拼接每个 server 的结果
@@ -135,7 +154,7 @@ local function make_handle_response(ctx)
                 latest_menu_anime = utils.format_json(final_items)
                 if input_loaded then
                     input.terminate()
-                    mp.add_timeout(0.1, function()
+                    add_playback_timeout(0.1, function()
                         open_menu_select(final_items)
                     end)
                 end
@@ -175,7 +194,8 @@ local function make_handle_response(ctx)
                 table.insert(ctx.server_items[server], {
                     title = anime.animeTitle,
                     hint = hint,
-                    value = { "script-message-to", mp.get_script_name(), "search-episodes-event", anime.animeTitle, anime.bangumiId, server },
+                    value = { "script-message-to", mp.get_script_name(), "search-episodes-event",
+                        anime.animeTitle, anime.bangumiId, server, tostring(get_async_generation()) },
                 })
                 ctx.total_count = (ctx.total_count or 0) + 1
             end
@@ -207,13 +227,13 @@ local function make_handle_response(ctx)
 
         if uosc_available then
             latest_menu_anime = update_menu_uosc(ctx.menu_type, ctx.menu_title, display_items, ctx.footnote, ctx.menu_cmd, ctx.query,
-                { "script-message-to", mp.get_script_name(), "cancel-active-request", ctx.menu_type })
+                nil, cancel_request_command(ctx.menu_type))
         else
             if not ctx.first_opened.val and input_loaded and (ctx.total_count or 0) > 0 then
                 ctx.first_opened.val = true
                 show_message("", 0)
                 input.terminate()
-                mp.add_timeout(0.1, function()
+                add_playback_timeout(0.1, function()
                     if ctx.rendered then return end
                     latest_menu_anime = utils.format_json(display_items)
                     open_menu_select(display_items)
@@ -290,7 +310,7 @@ function get_animes(query, filter_note)
     if uosc_available then
         active_request_type = menu_type
         update_menu_uosc(menu_type, menu_title, initial_message, footnote, menu_cmd, query, "spinner",
-            { "script-message-to", mp.get_script_name(), "cancel-active-request", menu_type })
+            cancel_request_command(menu_type))
     else
         show_message(initial_message, 30)
     end
@@ -356,7 +376,7 @@ function get_episodes(animeTitle, bangumiId, api_server)
     if uosc_available then
         active_request_type = menu_type
         update_menu_uosc(menu_type, menu_title, message, footnote, nil, nil, "spinner",
-            { "script-message-to", mp.get_script_name(), "cancel-active-request", menu_type })
+            cancel_request_command(menu_type))
     else
         show_message(message, 30)
     end
@@ -370,7 +390,7 @@ function get_episodes(animeTitle, bangumiId, api_server)
     request_cancelled = false
     active_request_type = menu_type
     active_request_cancel = call_cmd_async(args, function(err, stdout)
-        active_request_cancel = nil
+        active_request_cancel, active_request_type = nil, nil
         if request_cancelled then
             return
         end
@@ -427,7 +447,7 @@ function get_episodes(animeTitle, bangumiId, api_server)
                 title = episode.episodeTitle,
                 hint = episode.episodeNumber,
                 value = { "script-message-to", mp.get_script_name(), "load-danmaku",
-                animeTitle, episode.episodeTitle, episode.episodeId, api_server },
+                    animeTitle, episode.episodeTitle, episode.episodeId, api_server, tostring(get_async_generation()) },
                 keep_open = false,
                 selectable = true,
             })
@@ -466,12 +486,11 @@ function get_episodes(animeTitle, bangumiId, api_server)
         elseif input_loaded then
             show_message("", 0)
             input.terminate()
-            mp.add_timeout(0.1, function()
+            add_playback_timeout(0.1, function()
                 open_menu_select(items, nil, episode_index)
             end)
         end
     end)
-    active_request_type = menu_type
 end
 
 function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_cmd,
@@ -523,6 +542,7 @@ function update_menu_uosc(menu_type, menu_title, menu_item, menu_footnote, menu_
 end
 
 function open_menu_select(menu_items, is_time, default_item)
+    local gen = get_async_generation()
     local item_titles, item_values = {}, {}
     for i, v in ipairs(menu_items) do
         item_titles[i] = is_time and "[" .. v.hint .. "] " .. v.title or
@@ -535,6 +555,7 @@ function open_menu_select(menu_items, is_time, default_item)
         items = item_titles,
         default_item = default_item,
         submit = function(id)
+            if gen ~= get_async_generation() then return end
             input.terminate()
             perform_cancel_active_request()
             local v = item_values[id]
@@ -545,6 +566,7 @@ function open_menu_select(menu_items, is_time, default_item)
             end
         end,
         closed = function()
+            if gen ~= get_async_generation() then return end
             show_message("", 0)
             input.terminate()
             perform_cancel_active_request()
@@ -675,7 +697,7 @@ function open_input_menu()
     if uosc_available then
         open_input_menu_uosc()
     elseif input_loaded then
-        mp.add_timeout(0.01, function()
+        add_playback_timeout(0.01, function()
             open_input_menu_get()
         end)
     end
@@ -796,7 +818,7 @@ function open_add_menu_get()
                 mp.commandv("script-message-to", mp.get_script_name(), "add-source-event", text)
             end
 
-            mp.add_timeout(0.1, show_menu)
+            add_playback_timeout(0.1, show_menu)
         end
     })
 end
@@ -852,7 +874,7 @@ function open_add_menu()
     if uosc_available then
         open_add_menu_uosc()
     elseif input_loaded then
-        mp.add_timeout(0.01, function()
+        add_playback_timeout(0.01, function()
             open_add_menu_get()
         end)
     end
@@ -1214,8 +1236,8 @@ function open_delay_from_time_uosc(source, time, status)
     }
 
     if status == "error" then
-    menu_props.title = "输入非数字字符或范围出错"
-    mp.add_timeout(1.0, function() open_delay_from_time_uosc(source, time) end)
+        menu_props.title = "输入非数字字符或范围出错"
+        add_playback_timeout(1.0, function() open_delay_from_time_uosc(source, time) end)
     end
 
     local json_props = utils.format_json(menu_props)
@@ -1226,7 +1248,7 @@ function open_delay_from_time(source, time, status)
     if uosc_available then
         open_delay_from_time_uosc(source, time, status)
     elseif input_loaded then
-        mp.add_timeout(0.01, function()
+        add_playback_timeout(0.01, function()
             open_delay_from_time_get(source, time, status)
         end)
     else
@@ -1293,12 +1315,12 @@ function open_delay_menu_get(source, status)
                 status = ""
                 hint_text = "提示: 样式更改成功"
                 hint_style = "{\\c&HFFDE7F&}"
-                mp.add_timeout(1.5, build_menu)
+                add_playback_timeout(1.5, build_menu)
             elseif status == "error" then
                 status = ""
                 hint_text = "提示: 输入非数字字符或范围出错"
                 hint_style = "{\\c&H4C4CC3&}"
-                mp.add_timeout(1.5, build_menu)
+                add_playback_timeout(1.5, build_menu)
             end
 
 --            table.insert(menu_log, { text = input_text, style = "{\\c&HCCCCCC&}" })
@@ -1324,7 +1346,7 @@ function open_delay_menu_get(source, status)
                 input.terminate()
                 select_num = text:lower() == "w" and select_num - 1 or select_num + 1
                 select_num = (select_num > serial) and 1 or (select_num <= 0 and serial or select_num)
-                mp.add_timeout(0.01, function()
+                add_playback_timeout(0.01, function()
                     open_delay_menu_get(select_num)
                 end)
                 return
@@ -1380,7 +1402,7 @@ function open_delay_menu_uosc(source_url, status)
         if status == "error" then
             menu_props.title = "输入非数字字符或范围出错"
             -- 创建一个定时器，在1秒后触发回调函数，删除搜索栏错误信息
-            mp.add_timeout(1.0, function() open_delay_menu_uosc(source_url) end)
+            add_playback_timeout(1.0, function() open_delay_menu_uosc(source_url) end)
         else
             menu_props.title = "请输入数字，单位（秒）/ 或者按照形如\"14m15s\"的格式输入分钟数加秒数"
         end
@@ -1397,7 +1419,7 @@ function open_delay_menu(source, status)
     if uosc_available then
         open_delay_menu_uosc(source, status)
     elseif input_loaded then
-        mp.add_timeout(0.01, function()
+        add_playback_timeout(0.01, function()
             open_delay_menu_get(source, status)
         end)
     else
@@ -1685,7 +1707,7 @@ function open_add_total_menu_select()
         items = item_titles,
         submit = function(id)
             local cmd = item_values[id]
-            mp.add_timeout(0.1, function()
+            add_playback_timeout(0.1, function()
                 mp.commandv(unpack(cmd))
             end)
         end,
@@ -1818,7 +1840,8 @@ mp.register_script_message("search-anime-event", function(query)
     get_animes(search_name, filter_note)
 end)
 
-mp.register_script_message("search-episodes-event", function(animeTitle, bangumiId, api_server)
+mp.register_script_message("search-episodes-event", function(animeTitle, bangumiId, api_server, generation)
+    if is_stale_playback_message(generation) then return end
     perform_cancel_active_request()
     if uosc_available then
         mp.commandv("script-message-to", "uosc", "close-menu", "menu_anime")
@@ -1827,7 +1850,8 @@ mp.register_script_message("search-episodes-event", function(animeTitle, bangumi
     get_episodes(animeTitle, bangumiId, api_server)
 end)
 
-mp.register_script_message("load-danmaku", function(animeTitle, episodeTitle, episodeId, api_server)
+mp.register_script_message("load-danmaku", function(animeTitle, episodeTitle, episodeId, api_server, generation)
+    if is_stale_playback_message(generation) then return end
     ENABLED = true
     DANMAKU.anime = animeTitle
     DANMAKU.episode = episodeTitle
@@ -1857,17 +1881,19 @@ mp.register_script_message("open_content_danmaku_menu", function()
 end)
 
 mp.register_script_message("open-latest-menu-anime", function ()
+    if latest_menu_anime == "" then return end
     if uosc_available then
         mp.commandv("script-message-to", "uosc", "open-menu", latest_menu_anime)
     elseif input_loaded then
         show_message("", 0)
-        mp.add_timeout(0.1, function()
+        add_playback_timeout(0.1, function()
             open_menu_select(utils.parse_json(latest_menu_anime))
         end)
     end
 end)
 
-mp.register_script_message('cancel-active-request', function(menu_type)
+mp.register_script_message('cancel-active-request', function(menu_type, generation)
+    if is_stale_playback_message(generation) then return end
     perform_cancel_active_request(menu_type)
 end)
 
@@ -1997,7 +2023,7 @@ mp.register_script_message("setup-source-delay", function(query, text)
         if delay ~= nil then
             mp.commandv("script-message", "danmaku-delay", tostring(delay), "0", tostring(query))
             mp.commandv("script-message-to", "uosc", "close-menu", "menu_delay")
-            mp.add_timeout(0.1, function()
+            add_playback_timeout(0.1, function()
                 open_delay_menu(query, "refresh")
             end)
         else
